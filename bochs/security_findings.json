@@ -1,0 +1,93 @@
+[
+  {
+    "id": "VOODOO-001",
+    "title": "Rasterizer triangle dest/depth pointer OOB write (no VRAM bounds check)",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "142-147, 170-206",
+    "vulnerable_code": "dest = (Bit16u *) destbase + scry * v->fbi.rowpixels;\ndepth = (v->fbi.auxoffs != (Bit32u) ~0) ?\n    ((Bit16u *) (v->fbi.ram + v->fbi.auxoffs) + scry * v->fbi.rowpixels) :\n    NULL;\n/* ... then in PIXEL_PIPELINE_END macro (voodoo_data.h:3300): */\ndest[XX] = (r << 11) | (g << 5) | b;\ndepth[XX] = depthval;",
+    "guest_controls_input": "Guest controls: (1) rowpixels via fbiInit1/fbiInit6 x_tiles registers (V1/V2) or colBufferStride register (Banshee), max 2016 for V2 or 8191 for Banshee; (2) yorigin via fbiInit3 register; (3) scry = (yorigin - y) & clip_mask, where y comes from triangle vertex coordinates fully controlled by guest via vertexAy/vertexBy/vertexCy registers; (4) clip_mask = 0x3ff (V1/V2) or 0xfff (Banshee); (5) rgboffs via fbiInit2 buffer_pages. All registers writable when INITEN_ENABLE_HW_INIT bit is set (via PCI config register 0x40).",
+    "buffer_overflowed": "v->fbi.ram (heap-allocated, 4MB for V1/V2, 16MB for Banshee). dest pointer starts at v->fbi.ram + rgboffs[buf] (clamped to mask), then offset scry * rowpixels * 2 bytes is added without bounds check. For V2: max offset from destbase = 1023 * 2016 * 2 = 4,124,736 bytes. With rgboffs[1] at buffer_pages * 0x1000 (up to ~2MB), total offset from fbi.ram start = ~6.2MB, exceeding 4MB VRAM by ~2MB.",
+    "attack_path": "Guest writes to PCI config register 0x40 to set INITEN_ENABLE_HW_INIT -> writes fbiInit1/fbiInit2/fbiInit3/fbiInit6 to set large rowpixels, large rgboffs, yorigin=0 -> writes triangle vertex registers -> writes triangleCMD to trigger rasterization -> raster_function() computes dest pointer with scry*rowpixels offset -> PIXEL_PIPELINE_END writes dest[x] beyond VRAM allocation -> heap buffer overflow",
+    "impact": "Heap buffer overflow writing 16-bit values up to ~2MB past allocated VRAM. Could corrupt adjacent heap metadata or objects, potentially leading to code execution on the host. The write values (pixel colors) are partially guest-controlled through the color pipeline registers.",
+    "exploitable": true
+  },
+  {
+    "id": "VOODOO-002",
+    "title": "raster_fastfill dest/depth pointer OOB write",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "939, 942-946, 955, 957-962",
+    "vulnerable_code": "/* RGB buffer fill */\nBit16u *dest = (Bit16u *)destbase + scry * v->fbi.rowpixels;\nfor (x = startx; x < stopx && (x & 3) != 0; x++)\n    dest[x] = ditherow[x & 3];\n/* ... */\n/* Aux buffer fill */\nBit16u *dest = (Bit16u *)(v->fbi.ram + v->fbi.auxoffs) + scry * v->fbi.rowpixels;\nfor (x = startx; x < stopx && (x & 3) != 0; x++)\n    dest[x] = color;",
+    "guest_controls_input": "Guest controls: (1) rowpixels via fbiInit registers; (2) scry via yorigin and fastfill Y range from clipLowYHighY register (masked with clip_mask); (3) auxoffs via fbiInit2/auxBufferAddr register; (4) startx/stopx from clipLeftRight register; (5) fill color from color1 register (RGB) and zaColor register (aux). Triggered by writing fastfillCMD register.",
+    "buffer_overflowed": "v->fbi.ram (heap-allocated VRAM). The dest pointer calculation adds scry * rowpixels * 2 byte offset without validating the result stays within the VRAM allocation. For V2 with maximum rowpixels=2016 and scry=1023, offset=4.1MB from destbase which can exceed the 4MB VRAM when destbase has a non-zero rgboffs.",
+    "attack_path": "Guest configures fbiInit registers for large rowpixels -> sets clipLowYHighY/clipLeftRight for large Y range -> writes fastfillCMD register -> fastfill() calls poly_render_triangle_custom() -> raster_fastfill() computes dest with OOB scry * rowpixels offset -> dest[x] writes past VRAM allocation",
+    "impact": "Heap buffer overflow writing guest-controlled 16-bit color values. The fill pattern is controlled by the guest (color1 register for RGB, zaColor for depth). Can corrupt heap metadata, adjacent allocations, or emulator state objects.",
+    "exploitable": true
+  },
+  {
+    "id": "VOODOO-003",
+    "title": "LFB write pipelined path missing VRAM bounds check",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "2706-2760 vs 2762-2828",
+    "vulnerable_code": "/* NON-PIPELINED path (line 2720,2732) - HAS bounds check: */\nbufoffs = scry * v->fbi.rowpixels + x;\nif ((mask & LFB_RGB_PRESENT) && bufoffs < destmax) {\n    dest[bufoffs] = ...;\n}\n\n/* PIPELINED path (line 2774) - MISSING bounds check: */\ndest += scry * v->fbi.rowpixels;\n/* ... then in PIXEL_PIPELINE_END (voodoo_data.h:3300): */\ndest[XX] = (r << 11) | (g << 5) | b;",
+    "guest_controls_input": "Guest controls: (1) pipelined vs non-pipelined mode via LFBMODE_ENABLE_PIXEL_PIPELINE bit in lfbMode register; (2) LFB offset (encodes x,y coordinates) via MMIO address within the LFB aperture; (3) rowpixels via fbiInit registers; (4) yorigin via fbiInit3/lfbMode registers; (5) scry = (yorigin - y) & clip_mask where y is derived from LFB address offset. The guest simply writes to the LFB MMIO region with pixel pipeline enabled.",
+    "buffer_overflowed": "v->fbi.ram VRAM buffer. In the non-pipelined path, destmax = (fbi.mask + 1 - rgboffs) / 2 is checked before each write. In the pipelined path, dest pointer is advanced by scry * rowpixels without any VRAM boundary validation, then dest[XX] is written unconditionally (after passing pixel pipeline tests like depth/alpha).",
+    "attack_path": "Guest sets lfbMode register with ENABLE_PIXEL_PIPELINE bit set -> configures fbiInit registers for large rowpixels -> writes to LFB MMIO aperture (offset encodes high Y value) -> lfb_w() takes pipelined path -> dest += scry * rowpixels without bounds check -> PIXEL_PIPELINE_END writes dest[XX] past VRAM end",
+    "impact": "Heap overflow via the pipelined LFB write path. The non-pipelined path correctly validates bufoffs < destmax, but the pipelined path was not updated with the same safety check. Write values are guest-controlled ARGB pixel data.",
+    "exploitable": true
+  },
+  {
+    "id": "VOODOO-004",
+    "title": "voodoo2_bitblt inner loop pointer advance without VRAM re-masking",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "1446-1479 (screen-to-screen), 1490-1521 (rect fill), 1531-1550 (SGRAM fill)",
+    "vulnerable_code": "/* Screen-to-screen BLT (cmd=0), line 1447-1468: */\nfor (r = 0; r <= rows; r++) {\n    dst_ptr = &v->fbi.ram[doffset & v->fbi.mask];  /* masked initially */\n    src_ptr = &v->fbi.ram[soffset & v->fbi.mask];\n    for (c = 0; c < cols; c++) {\n        voodoo2_bitblt_mux(BLT.rop[rop], dst_ptr, src_ptr, 2);\n        dst_ptr += 2;   /* NOT re-masked! */\n        src_ptr += 2;   /* NOT re-masked! */\n    }\n    doffset += dstride;  /* NOT re-masked before next row! */\n}\n\n/* SGRAM fill (cmd=3), line 1543-1547: */\nfor (c = 0; c < size; c++) {\n    *dst_ptr = BLT.fgcolor[0];\n    *(dst_ptr + 1) = BLT.fgcolor[1];\n    dst_ptr += 2;   /* NOT re-masked! */\n}",
+    "guest_controls_input": "Guest fully controls all BLT parameters via MMIO register writes: (1) bltCommand selects operation and source format; (2) bltSrcBaseAddr / bltDstBaseAddr set base addresses (masked only on initial row start); (3) bltXYStrides sets source/destination strides; (4) bltSize sets width (up to 2048) and height (up to 2048); (5) bltSrcXY / bltDstXY set coordinates; (6) bltColor / bltRop set fill color and raster operation. Writing bltCommand triggers the BLT operation.",
+    "buffer_overflowed": "v->fbi.ram (heap-allocated, 4MB for Voodoo2). The initial dst_ptr/src_ptr are computed with & v->fbi.mask to stay within VRAM, but the inner loop advances the pointers by +2 per column without re-masking. With cols up to 2048, the pointer can advance up to 4096 bytes past the initially-masked position. If the initial position is near the end of VRAM, writes go past the allocation. For SGRAM fill: size can be up to 2048 entries (4096 bytes written).",
+    "attack_path": "Guest writes bltDstBaseAddr to position near end of VRAM -> writes bltSize with large width -> writes bltCommand with cmd=0 (screen-to-screen) or cmd=2 (rect fill) or cmd=3 (SGRAM fill) -> voodoo2_bitblt() starts with masked pointer but inner loop advances past VRAM end -> heap buffer overflow up to 4096 bytes past VRAM",
+    "impact": "Heap buffer overflow of up to 4096 bytes past the VRAM allocation. For screen-to-screen BLT, both OOB read (from src_ptr) and OOB write (to dst_ptr) are possible. The OOB read leaks host heap data; the OOB write corrupts host heap with guest-controlled data (fill color, or copied pixel data).",
+    "exploitable": true
+  },
+  {
+    "id": "VOODOO-005",
+    "title": "voodoo2_bitblt_cpu_to_screen OOB write via dst_ptr advance",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "1557-1700",
+    "vulnerable_code": "Bit32u doffset = BLT.dst_base + BLT.dst_y * BLT.dst_pitch + BLT.cur_x * 2;\ndst_ptr = &v->fbi.ram[doffset & v->fbi.mask];\n/* ... then in multi-row mode (colfmt=1, line 1615): */\ndst_ptr += BLT.dst_pitch;  /* advances by guest-controlled stride, NOT re-masked */\n/* ... or in color mode (colfmt=2, line 1650): */\ndst_ptr += 2;  /* NOT re-masked */",
+    "guest_controls_input": "Guest controls: (1) dst_base via bltDstBaseAddr register; (2) dst_pitch via bltXYStrides register (up to 0xFC0 = 4032 bytes); (3) dst_y, dst_x, dst_w, dst_h via bltDstXY and bltSize registers; (4) src_fmt (color format) via bltCommand bits 3-7; (5) pixel data via bltData register writes (CPU-to-screen transfer). Each bltData write triggers one invocation.",
+    "buffer_overflowed": "v->fbi.ram (heap-allocated VRAM). Initial dst_ptr is masked with fbi.mask, but subsequent pointer advances (dst_ptr += 2 or dst_ptr += BLT.dst_pitch) are NOT re-masked. In multi-row mode (colfmt=1), dst_ptr advances by dst_pitch (up to 4032 bytes) per row without re-masking, allowing writes far past VRAM.",
+    "attack_path": "Guest configures BLT registers with dst_base near end of VRAM and large dst_pitch -> sets bltCommand for CPU-to-screen with multi-row color format -> writes bltData repeatedly -> voodoo2_bitblt_cpu_to_screen() advances dst_ptr past VRAM end via dst_ptr += BLT.dst_pitch -> heap overflow",
+    "impact": "Heap buffer overflow writing guest-supplied pixel data. Each bltData write from the guest delivers 4 bytes of data that gets written to the framebuffer. When dst_ptr exceeds VRAM bounds, guest pixel data overwrites host heap memory.",
+    "exploitable": true
+  },
+  {
+    "id": "VOODOO-006",
+    "title": "Banshee colBufferStride allows extreme rowpixels amplifying all rasterizer OOB writes",
+    "severity": "HIGH",
+    "file": "iodev/display/voodoo_func.h",
+    "lines": "3521-3526",
+    "vulnerable_code": "case cmdFifoAMax:\n/*  case colBufferStride: -- Banshee */\n    if (v->type == VOODOO_2 && (chips & 1)) {\n        /* ... */\n    } else if (v->type >= VOODOO_BANSHEE && (chips & 1)) {\n        if (data & 0x8000)\n            v->fbi.rowpixels = (data & 0x7f) << 6;   /* max = 127*64 = 8128 */\n        else\n            v->fbi.rowpixels = (data & 0x3fff) >> 1;  /* max = 8191 */\n    }",
+    "guest_controls_input": "Guest writes to the colBufferStride register (offset 0x1F0, shared with cmdFifoAMax in V2). For Banshee/Voodoo3, rowpixels is set directly from the register value with no upper bound validation. The maximum value is 8191 pixels per row. Combined with Banshee clip_mask of 0xfff (4095 max scry), this creates massive OOB potential.",
+    "buffer_overflowed": "All framebuffer writes using rowpixels as a stride multiplier. With rowpixels=8191 and scry=4095: byte offset from destbase = 4095 * 8191 * 2 = 67,084,290 bytes. Banshee VRAM is 16MB = 16,777,216 bytes. This allows writes up to ~50MB past the VRAM allocation, affecting raster_function, raster_fastfill, and lfb_w pipelined path.",
+    "attack_path": "Guest writes colBufferStride with value 0x3FFE (rowpixels = 8191) -> triggers any rasterization operation with high scry value -> dest pointer computed as destbase + scry * 8191 * 2 -> write goes ~50MB past the 16MB VRAM allocation -> massive heap corruption",
+    "impact": "Amplification vulnerability that makes all rasterizer/fastfill/LFB OOB writes dramatically worse on Banshee/Voodoo3. Without any validation on rowpixels, a single register write enables writes up to 50MB past allocated VRAM.",
+    "exploitable": true
+  },
+  {
+    "id": "PNIC-001",
+    "title": "PNIC rData buffer overflow via BX_PANIC continuation on length check",
+    "severity": "MEDIUM",
+    "file": "iodev/network/pcipnic.cc",
+    "lines": "351-362",
+    "vulnerable_code": "case PNIC_REG_LEN:\n    if (value > PNIC_DATA_SIZE)\n        BX_PANIC((\"PNIC bad length %u written to length register, max is %u\",\n            value, PNIC_DATA_SIZE));\n    BX_PNIC_THIS s.rLength = value;  /* ASSIGNED UNCONDITIONALLY! */\n    BX_PNIC_THIS s.rDataCursor = 0;\n    break;\n\ncase PNIC_REG_DATA:\n    if (BX_PNIC_THIS s.rDataCursor >= BX_PNIC_THIS s.rLength)\n        BX_PANIC((...));\n    BX_PNIC_THIS s.rData[BX_PNIC_THIS s.rDataCursor++] = value;  /* OOB if rLength > 4096 */\n    break;",
+    "guest_controls_input": "Guest writes to PNIC I/O ports: (1) writes value > 4096 to PNIC_REG_LEN (offset 0x02), which triggers BX_PANIC but unconditionally sets rLength = value; (2) then writes to PNIC_REG_DATA (offset 0x04) repeatedly, each write storing a byte at rData[rDataCursor++]. Since rLength was set above 4096, the bounds check (rDataCursor >= rLength) does not trigger until well past the buffer end.",
+    "buffer_overflowed": "bx_pnic_t::rData[PNIC_DATA_SIZE] where PNIC_DATA_SIZE = 4096. This is a Bit8u[4096] array within the bx_pnic_t struct, which is a member of the heap-allocated bx_pcipnic_c object. Writes past rData[4095] corrupt subsequent struct members: rDataCursor (Bit16u), recvIndex (int), recvQueueLength (int), recvRing[4][4096], recvRingLength[4], etc.",
+    "attack_path": "Guest writes to PCI I/O port for PNIC_REG_LEN with value > 4096 -> BX_PANIC fires but if configured to continue (or user clicks Continue), rLength is set to oversized value -> guest writes repeatedly to PNIC_REG_DATA port -> each write stores byte at rData[rDataCursor++] -> once rDataCursor >= 4096, writes go past rData buffer into subsequent struct members",
+    "impact": "Heap corruption of bx_pcipnic_c object members. Conditional on BX_PANIC being configured to continue execution (non-default but common for testing/debugging). If exploitable, allows overwriting recvIndex and recvQueueLength which could lead to further memory corruption when packets are received. The rLength = value assignment after the BX_PANIC check is a coding pattern error - the assignment should be inside an else block or protected by a return.",
+    "exploitable": "Conditionally - requires BX_PANIC configured to continue (action=report or action=continue). In default configuration BX_PANIC halts, making this unexploitable. However, the unsafe coding pattern (check-then-unconditionally-assign) is a latent vulnerability."
+  }
+]
