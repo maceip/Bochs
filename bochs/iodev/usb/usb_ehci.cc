@@ -74,6 +74,9 @@ static const int USB_RET_PROCERR = -99;
 
 #define BUFF_SIZE        5*4096   // Max bytes to transfer per transaction
 #define MAX_QH           100      // Max allowable queue heads in a chain
+#define MAX_ITD          256      // Max iTD/siTD entries per traversal
+#define MAX_PACKETS_FILL 128      // Max packets to queue in fill_queue()
+#define MAX_SCHEDULE_ITERS 2048   // Max state machine iterations per advance_state() call
 #define MIN_FR_PER_TICK  3        // Min frames to process when catching up
 
 /*  Internal periodic / asynchronous schedule state machine states
@@ -319,7 +322,7 @@ void bx_usb_ehci_c::init(void)
   BX_EHCI_THIS hub.cap_regs.CapLength = OPS_REGS_OFFSET;
   BX_EHCI_THIS hub.cap_regs.HciVersion = 0x0100;
   BX_EHCI_THIS hub.cap_regs.HcsParams = (EHCI_N_CC << 12) | (EHCI_N_PCC << 8) | (EHCI_PORT_ROUTE << 7) | USB_EHCI_PORTS;
-  BX_EHCI_THIS hub.cap_regs.HccParams = EHCI_HCCPARAMS_EECP(0x68) | EHCI_HCCPARAMS_ISO_THRESH(7) | EHCI_HCCPARAMS_64BIT;
+  BX_EHCI_THIS hub.cap_regs.HccParams = EHCI_HCCPARAMS_EECP(0x68) | EHCI_HCCPARAMS_ISO_THRESH(7);
   BX_EHCI_THIS hub.cap_regs.HcspPortRoute = create_port_routing(EHCI_N_CC, EHCI_N_PCC);
 
   // initialize runtime configuration
@@ -810,7 +813,7 @@ bool bx_usb_ehci_c::get_port_routing(int port, int *n_cc, int *n_pcc)
 bool bx_usb_ehci_c::read_handler(bx_phy_address addr, unsigned len, void *data, void *param)
 {
   Bit32u val = 0, val_hi = 0;
-  int port;
+  unsigned port;
   const Bit32u offset = (Bit32u) (addr - BX_EHCI_THIS pci_bar[0].addr);
 
   if (offset < OPS_REGS_OFFSET) {
@@ -934,7 +937,8 @@ bool bx_usb_ehci_c::write_handler(bx_phy_address addr, unsigned len, void *data,
   Bit32u value = *((Bit32u *) data);
   Bit32u value_hi = *((Bit32u *) ((Bit8u *) data + 4));     // Q: should value and value_hi to be swapped on BIG_ENDIAN platform ?
   bool oldcfg, oldpo, oldpr, oldfpr;
-  int i, port;
+  int i;
+  unsigned port;
   const Bit32u offset = (Bit32u) (addr - BX_EHCI_THIS pci_bar[0].addr);
 
   // modify val and val_hi per len of data to write
@@ -2006,8 +2010,13 @@ int bx_usb_ehci_c::fill_queue(EHCIPacket *p)
   EHCIQueue *q = p->queue;
   EHCIqtd qtd = p->qtd;
   Bit32u qtdaddr;
+  int count = 0;
 
   for (;;) {
+    if (++count > MAX_PACKETS_FILL) {
+      BX_ERROR(("fill_queue: packet limit reached (%d packets)", count));
+      break;
+    }
     if (NLPTR_TBIT(qtd.altnext) == 0) {
       break;
     }
@@ -2159,8 +2168,14 @@ void bx_usb_ehci_c::advance_state(int async)
 {
   EHCIQueue *q = NULL;
   int again;
+  int iterations = 0;
 
   do {
+    if (++iterations > MAX_SCHEDULE_ITERS) {
+      BX_ERROR(("advance_state: schedule traversal limit reached (%d iterations)", iterations));
+      BX_EHCI_THIS set_state(async, EST_ACTIVE);
+      break;
+    }
     switch (BX_EHCI_THIS get_state(async)) {
       case EST_WAITLISTHEAD:
         again = BX_EHCI_THIS state_waitlisthead(async);
